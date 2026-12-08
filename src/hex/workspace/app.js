@@ -127,3 +127,26 @@ if(token)enter().catch(e=>{notice(e.message);sessionStorage.removeItem('hexToken
 setInterval(()=>{if(!refreshTask)refresh().catch(e=>notice(e.message));},5000);
 
 $('refresh-reports').onclick=async()=>{const button=$('refresh-reports');button.disabled=true;try{const r=await api('/demo/refresh-reports','POST');feedback('settings-feedback',r.message);await refresh();}catch(e){feedback('settings-feedback',e.message,true);}finally{button.disabled=false;}};
+// Security controls are visible only for the existing local coordinator account.
+const securityPanel=document.createElement('section');
+securityPanel.className='panel';
+securityPanel.hidden=true;
+securityPanel.innerHTML='<h2>Security monitoring</h2><p class="helper">Local demonstration · No request bodies, passwords or patient descriptions are logged.</p><button id="security-refresh" type="button" class="secondary">Check security & audit integrity</button> <button id="security-demo" type="button" class="secondary">Generate fictional security events</button><div id="security-output" role="status" aria-live="polite"></div>';
+$('activity').before(securityPanel);
+async function showSecurity(){
+  try{
+    const data=await api('/security/summary');
+    $('security-output').replaceChildren();
+    const summary=document.createElement('p');
+    summary.textContent=`Audit integrity: ${data.integrity.valid?'Verified':'FAILED — investigate changes'} · ${data.integrity.entries} entries. ${data.login_limit}.`;
+    $('security-output').append(summary);
+    const caveat=document.createElement('p');caveat.className='helper';caveat.textContent=data.integrity.scope;$('security-output').append(caveat);
+    for(const alert of data.alerts||[]){const warning=document.createElement('p');warning.className='error';warning.textContent=(alert.simulated?'FICTIONAL ALERT: ':'ALERT: ')+alert.category.replaceAll('_',' ')+' — '+alert.count+' events in five minutes.';document.getElementById('security-output').append(warning);}
+    for(const event of data.events){const row=document.createElement('p');row.textContent=`${event.simulated?'FICTIONAL SAMPLE':'OBSERVED'} · ${event.category.replaceAll('_',' ')} · ${new Date(event.created_at).toLocaleString()}`;$('security-output').append(row);}
+    if(!data.events.length){const empty=document.createElement('p');empty.textContent='No security events recorded.';$('security-output').append(empty);}
+  }catch(error){$('security-output').textContent=error.message;}
+}
+$('security-refresh').onclick=showSecurity;
+$('security-demo').onclick=async()=>{try{await api('/security/demo','POST');await showSecurity();}catch(error){$('security-output').textContent=error.message;}};
+new MutationObserver(()=>{securityPanel.hidden=$('workspace').hidden||$('admin').hidden;}).observe($('workspace'),{attributes:true,subtree:true,attributeFilter:['hidden']});
+

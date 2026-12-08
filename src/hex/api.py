@@ -14,7 +14,7 @@ from .constraint_parser import parse_constraint_message
 from .privacy.gate import sanitize_batch
 from .care_matching import interpret, match_care, explain_with_groq
 from .impact import benchmark
-from . import groq
+from . import groq, security
 
 app = FastAPI(title='HEX central hospital system')
 
@@ -26,7 +26,16 @@ async def validation_error(request, exc):
 
 @app.middleware('http')
 async def fresh_local_interfaces(request, call_next):
-    response = await call_next(request)
+    if request.url.path == '/api/auth/login' and not security.login_allowed(request.client.host if request.client else 'local'):
+        security.event('login_rate_limited')
+        response = JSONResponse(status_code=429, content={'detail':'Too many demo sign-in attempts. Try again in one minute.'}, headers={'Retry-After':'60'})
+    else:
+        response = await call_next(request)
+        if request.url.path.startswith('/api/') and response.status_code in (401, 403, 422):
+            security.event({401:'authentication_failed',403:'access_denied',422:'validation_rejected'}[response.status_code])
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'same-origin'
     if request.url.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
     if request.url.path == '/' or request.url.path.startswith(('/find-care', '/hospital')):
@@ -86,7 +95,9 @@ def own(user, hid):
         raise HTTPException(403, 'You can update only your own hospital')
 
 def audit(conn, user, target, operation, before, after):
+    security.seal(conn)
     conn.execute('INSERT INTO audit_events(actor_id,actor_role,target,operation,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?)', (user['actor_id'], user['role'], target, operation, json.dumps(before), json.dumps(after), db.now()))
+    security.seal(conn)
 
 def hospital_rows():
     with db.connect() as conn:
@@ -108,6 +119,9 @@ def hospital_rows():
 @app.on_event('startup')
 def startup():
     db.init_db()
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        security.seal(conn)
     db.seed_cases()
     planning.request_run()
 
@@ -356,6 +370,26 @@ def refresh_demo_reports(user=Depends(operator)):
 def ml_evaluation(user=Depends(operator)):
     path = db.ROOT / 'models/evaluation.json'
     return json.loads(path.read_text()) if path.exists() else dict(available=False)
+
+def security_admin(user):
+    if user['role'] != 'government':
+        raise HTTPException(403, 'Network administrator access required')
+
+@app.get('/api/security/summary')
+def security_summary(user=Depends(operator)):
+    security_admin(user)
+    with db.connect() as conn:
+        integrity = security.verify(conn)
+        events = [dict(r) for r in conn.execute('SELECT * FROM security_events ORDER BY id DESC LIMIT 50')]
+        alerts = [dict(r) for r in conn.execute("SELECT category, simulated, COUNT(*) AS count FROM security_events WHERE created_at>=? GROUP BY category, simulated HAVING COUNT(*)>=5", (datetime.fromtimestamp(datetime.now(timezone.utc).timestamp()-300, timezone.utc).isoformat(timespec='seconds'),))]
+    return dict(integrity=integrity, events=events, alerts=alerts, login_limit='20 attempts per minute per client; process-local', environment='Local fictional demonstration')
+
+@app.post('/api/security/demo')
+def security_demo(user=Depends(operator)):
+    security_admin(user)
+    for category in ('authentication_failed', 'access_denied', 'validation_rejected'):
+        security.event(category, simulated=True)
+    return dict(ok=True, message='Added three labelled fictional security events. Hospital data unchanged.')
 
 @app.get('/')
 def home():
